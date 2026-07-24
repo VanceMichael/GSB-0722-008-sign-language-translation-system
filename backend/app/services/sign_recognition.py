@@ -1,6 +1,9 @@
+import math
+import time
+import uuid
 import numpy as np
 from typing import List, Dict, Any, Optional
-from collections import deque
+from collections import deque, Counter, OrderedDict
 import joblib
 import os
 
@@ -205,7 +208,6 @@ class StaticSignRecognizer:
         if len(self.prediction_history) == 0:
             return None
         
-        from collections import Counter
         counts = Counter(self.prediction_history)
         most_common = counts.most_common(1)
         
@@ -215,6 +217,9 @@ class StaticSignRecognizer:
                 return sign
         
         return None
+    
+    def reset(self) -> None:
+        self.prediction_history.clear()
     
     def get_all_letters(self) -> List[Dict]:
         letters = []
@@ -475,84 +480,352 @@ class DynamicSignRecognizer:
         self.sequence_buffer.clear()
 
 
-class SignRecognitionService:
-    def __init__(self, config: Dict = None):
+class StabilityTracker:
+    def __init__(self, window_size: int = 10, threshold: float = 0.7):
+        self.window_size = window_size
+        self.threshold = threshold
+        self.required_count = math.ceil(threshold * window_size)
+        self.window = deque(maxlen=window_size)
+        self.current_stable = None
+    
+    def _compute(self, instant_prediction: Optional[str], instant_confidence: float) -> Dict[str, Any]:
+        counts = Counter(p for p, _ in self.window if p is not None)
+        top_sign, top_count = (None, 0)
+        if counts:
+            top_sign, top_count = counts.most_common(1)[0]
+        top_ratio = top_count / self.window_size if self.window_size else 0.0
+        
+        newly_stable = None
+        if top_sign is not None and top_count >= self.required_count:
+            if self.current_stable != top_sign:
+                newly_stable = top_sign
+            self.current_stable = top_sign
+            state = 'stable'
+        else:
+            self.current_stable = None
+            newly_stable = None
+            state = 'pending' if (counts or self.window) else 'idle'
+        
+        top_confs = [c for p, c in self.window if p == top_sign]
+        avg_conf = sum(top_confs) / len(top_confs) if top_confs else 0.0
+        
+        return {
+            'state': state,
+            'instant_guess': instant_prediction,
+            'instant_confidence': float(instant_confidence),
+            'stable_value': self.current_stable,
+            'stable_confidence': float(avg_conf) if state == 'stable' else 0.0,
+            'newly_stable': newly_stable,
+            'window_frames': len(self.window),
+            'window_size': self.window_size,
+            'top_sign': top_sign,
+            'top_count': top_count,
+            'top_ratio': float(top_ratio),
+            'required_count': self.required_count,
+            'threshold': self.threshold,
+        }
+    
+    def add(self, instant_prediction: Optional[str], instant_confidence: float = 0.0) -> Dict[str, Any]:
+        self.window.append((instant_prediction, float(instant_confidence)))
+        return self._compute(instant_prediction, float(instant_confidence))
+    
+    def snapshot(self) -> Dict[str, Any]:
+        return self._compute(None, 0.0)
+    
+    def reset(self) -> None:
+        self.window.clear()
+        self.current_stable = None
+
+
+class SignSession:
+    def __init__(self, session_id: str, config: Dict = None):
+        self.session_id = session_id
         self.config = config or {}
         
         self.static_recognizer = StaticSignRecognizer(
             self.config.get('static_config', {})
         )
-        
         self.dynamic_recognizer = DynamicSignRecognizer(
             self.config.get('dynamic_config', {})
         )
         
         self.mode = 'static'
-        self.current_sentence = []
-        self.sentence_buffer = []
+        self.current_sentence: List[str] = []
+        self.stability = StabilityTracker(
+            window_size=SignRecognitionService.STABILITY_WINDOW_SIZE,
+            threshold=SignRecognitionService.STABILITY_THRESHOLD,
+        )
+        self.created_at = time.time()
+        self.last_seen = time.time()
+    
+    def touch(self) -> None:
+        self.last_seen = time.time()
     
     def set_mode(self, mode: str) -> None:
-        if mode in ['static', 'dynamic']:
+        if mode in ['static', 'dynamic'] and mode != self.mode:
             self.mode = mode
-            self.dynamic_recognizer.reset()
+            self.reset_stability()
+    
+    def reset_stability(self) -> None:
+        self.static_recognizer.reset()
+        self.dynamic_recognizer.reset()
+        self.stability.reset()
+    
+    def clear_sentence(self) -> None:
+        self.current_sentence = []
+        self.reset_stability()
+    
+    def append_to_sentence(self, value: Optional[str]) -> None:
+        if not value:
+            return
+        if not self.current_sentence or self.current_sentence[-1] != value:
+            self.current_sentence.append(value)
+    
+    def empty_stability(self) -> Dict[str, Any]:
+        return SignRecognitionService._format_stability_dict({
+            'state': 'idle',
+            'instant_guess': None,
+            'instant_confidence': 0.0,
+            'stable_value': None,
+            'stable_confidence': 0.0,
+            'window_frames': 0,
+            'window_size': self.stability.window_size,
+            'top_count': 0,
+            'top_ratio': 0.0,
+            'required_count': self.stability.required_count,
+            'threshold': self.stability.threshold,
+        })
     
     def process_frame(
-        self, 
-        hand_features: np.ndarray, 
-        hand_data: Dict
+        self,
+        hand_features: np.ndarray,
+        hand_data: Dict,
     ) -> Dict[str, Any]:
-        result = {
+        result: Dict[str, Any] = {
             'mode': self.mode,
             'success': False,
             'result': None,
-            'sentence': ''.join(self.current_sentence)
+            'sentence': ''.join(self.current_sentence),
+            'stability': self.empty_stability(),
         }
         
         if self.mode == 'static':
             recognition = self.static_recognizer.recognize(hand_features, hand_data)
-            if recognition['success']:
+            instant = recognition.get('sign') if recognition.get('success') else None
+            instant_conf = recognition.get('confidence', 0.0) if instant else 0.0
+            stab = self.stability.add(instant, instant_conf)
+            
+            if stab['newly_stable'] is not None:
+                self.append_to_sentence(stab['newly_stable'])
+                result['sentence'] = ''.join(self.current_sentence)
+            
+            result['stability'] = SignRecognitionService._format_stability_dict(stab)
+            
+            if stab['state'] == 'stable' and stab['stable_value'] is not None:
+                sign = stab['stable_value']
+                sign_info = self.static_recognizer.sign_database.get(sign, {})
                 result['success'] = True
                 result['result'] = {
                     'type': 'letter',
-                    'value': recognition['sign'],
-                    'confidence': recognition['confidence'],
-                    'description': recognition['description'],
-                    'audio_text': recognition['audio_text']
+                    'value': sign,
+                    'confidence': stab['stable_confidence'],
+                    'description': sign_info.get('description', ''),
+                    'audio_text': sign_info.get('audio_text', sign),
                 }
-                self._update_sentence(recognition['sign'])
         else:
             self.dynamic_recognizer.add_frame(hand_data)
             recognition = self.dynamic_recognizer.recognize()
-            if recognition['success']:
+            if recognition.get('success'):
+                word = recognition['word']
+                self.append_to_sentence(word)
+                self.dynamic_recognizer.reset()
+                stab = {
+                    'state': 'stable',
+                    'instant_guess': word,
+                    'instant_confidence': recognition.get('confidence', 0.0),
+                    'stable_value': word,
+                    'stable_confidence': recognition.get('confidence', 0.0),
+                    'newly_stable': word,
+                    'window_frames': 0,
+                    'window_size': self.stability.window_size,
+                    'top_sign': word,
+                    'top_count': self.stability.required_count,
+                    'top_ratio': 1.0,
+                    'required_count': self.stability.required_count,
+                    'threshold': self.stability.threshold,
+                }
                 result['success'] = True
                 result['result'] = {
                     'type': 'word',
-                    'value': recognition['word'],
+                    'value': word,
                     'confidence': recognition['confidence'],
                     'description': recognition['description'],
-                    'audio_text': recognition['audio_text']
+                    'audio_text': recognition['audio_text'],
                 }
-                self._update_sentence(recognition['word'])
-                self.dynamic_recognizer.reset()
+                result['sentence'] = ''.join(self.current_sentence)
+                result['stability'] = SignRecognitionService._format_stability_dict(stab)
+            else:
+                stab = {
+                    'state': 'pending' if len(self.dynamic_recognizer.sequence_buffer) > 0 else 'idle',
+                    'instant_guess': None,
+                    'instant_confidence': 0.0,
+                    'stable_value': None,
+                    'stable_confidence': 0.0,
+                    'newly_stable': None,
+                    'window_frames': len(self.dynamic_recognizer.sequence_buffer),
+                    'window_size': self.stability.window_size,
+                    'top_sign': None,
+                    'top_count': 0,
+                    'top_ratio': 0.0,
+                    'required_count': self.stability.required_count,
+                    'threshold': self.stability.threshold,
+                }
+                result['stability'] = SignRecognitionService._format_stability_dict(stab)
         
         return result
+
+
+class SignRecognitionService:
+    STABILITY_WINDOW_SIZE = 10
+    STABILITY_THRESHOLD = 0.7
+    MAX_SESSIONS = 200
+    SESSION_TTL_SECONDS = 60 * 60
     
-    def _update_sentence(self, value: str) -> None:
-        if not self.sentence_buffer or self.sentence_buffer[-1] != value:
-            self.sentence_buffer.append(value)
-            
-            if len(self.sentence_buffer) >= 3:
-                if len(set(self.sentence_buffer[-3:])) == 1:
-                    if self.sentence_buffer[-1] != (self.current_sentence[-1] if self.current_sentence else None):
-                        self.current_sentence.append(value)
-                    self.sentence_buffer = []
+    def __init__(self, config: Dict = None):
+        self.config = config or {}
+        self._sessions: "OrderedDict[str, SignSession]" = OrderedDict()
+        
+        self._static_letters_cache: Optional[List[Dict]] = None
+        self._dynamic_words_cache: Optional[List[Dict]] = None
     
-    def clear_sentence(self) -> None:
-        self.current_sentence = []
-        self.sentence_buffer = []
+    def start_session(self) -> str:
+        return self._create_session()
+    
+    def _create_session(self) -> str:
+        session_id = uuid.uuid4().hex
+        self._sessions[session_id] = SignSession(session_id, self.config)
+        self._evict_if_needed()
+        return session_id
+    
+    def _get_session(self, session_id: Optional[str], create: bool = True) -> SignSession:
+        if session_id and session_id in self._sessions:
+            session = self._sessions[session_id]
+            self._sessions.move_to_end(session_id)
+            session.touch()
+            return session
+        
+        if create:
+            new_id = self._create_session()
+            return self._sessions[new_id]
+        
+        raise KeyError(f'unknown session_id: {session_id!r}')
+    
+    def _evict_if_needed(self) -> None:
+        now = time.time()
+        expired = [
+            sid for sid, s in self._sessions.items()
+            if now - s.last_seen > self.SESSION_TTL_SECONDS
+        ]
+        for sid in expired:
+            self._sessions.pop(sid, None)
+        
+        while len(self._sessions) > self.MAX_SESSIONS:
+            self._sessions.popitem(last=False)
+    
+    def process_frame(
+        self,
+        session_id: Optional[str],
+        hand_features: np.ndarray,
+        hand_data: Dict,
+    ) -> Dict[str, Any]:
+        session = self._get_session(session_id, create=True)
+        result = session.process_frame(hand_features, hand_data)
+        result['session_id'] = session.session_id
+        return result
+    
+    def set_mode(self, session_id: Optional[str], mode: str) -> str:
+        session = self._get_session(session_id, create=True)
+        session.set_mode(mode)
+        return session.session_id
+    
+    def reset_session(self, session_id: Optional[str]) -> str:
+        session = self._get_session(session_id, create=True)
+        session.reset_stability()
+        return session.session_id
+    
+    def clear_sentence(self, session_id: Optional[str]) -> str:
+        session = self._get_session(session_id, create=True)
+        session.clear_sentence()
+        return session.session_id
+    
+    def get_status(self, session_id: Optional[str]) -> Dict[str, Any]:
+        if session_id and session_id in self._sessions:
+            session = self._get_session(session_id, create=False)
+            return {
+                'session_id': session.session_id,
+                'current_mode': session.mode,
+                'current_sentence': ''.join(session.current_sentence),
+                'stability': self._format_stability_dict(session.stability.snapshot()),
+            }
+        return {
+            'session_id': None,
+            'current_mode': 'static',
+            'current_sentence': '',
+            'stability': self._format_stability_dict({
+                'state': 'idle',
+                'instant_guess': None,
+                'instant_confidence': 0.0,
+                'stable_value': None,
+                'stable_confidence': 0.0,
+                'window_frames': 0,
+                'window_size': self.STABILITY_WINDOW_SIZE,
+                'top_count': 0,
+                'top_ratio': 0.0,
+                'required_count': math.ceil(self.STABILITY_THRESHOLD * self.STABILITY_WINDOW_SIZE),
+                'threshold': self.STABILITY_THRESHOLD,
+            }),
+        }
+    
+    def get_stability_snapshot(self, session_id: Optional[str] = None) -> Dict[str, Any]:
+        return self.get_status(session_id)['stability']
     
     def get_learning_content(self) -> Dict[str, List]:
         return {
-            'letters': self.static_recognizer.get_all_letters(),
-            'words': self.dynamic_recognizer.get_all_words()
+            'letters': self._get_all_letters(),
+            'words': self._get_all_words(),
+        }
+    
+    def get_all_letters(self) -> List[Dict]:
+        return self._get_all_letters()
+    
+    def get_all_words(self) -> List[Dict]:
+        return self._get_all_words()
+    
+    def _get_all_letters(self) -> List[Dict]:
+        if self._static_letters_cache is None:
+            probe = StaticSignRecognizer(self.config.get('static_config', {}))
+            self._static_letters_cache = probe.get_all_letters()
+        return self._static_letters_cache
+    
+    def _get_all_words(self) -> List[Dict]:
+        if self._dynamic_words_cache is None:
+            probe = DynamicSignRecognizer(self.config.get('dynamic_config', {}))
+            self._dynamic_words_cache = probe.get_all_words()
+        return self._dynamic_words_cache
+    
+    @staticmethod
+    def _format_stability_dict(stab: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            'state': stab['state'],
+            'instant_guess': stab['instant_guess'],
+            'instant_confidence': round(float(stab.get('instant_confidence', 0.0)), 4),
+            'stable_value': stab['stable_value'],
+            'stable_confidence': round(float(stab.get('stable_confidence', 0.0)), 4),
+            'window_frames': stab['window_frames'],
+            'window_size': stab['window_size'],
+            'top_count': stab['top_count'],
+            'top_ratio': round(float(stab.get('top_ratio', 0.0)), 4),
+            'required_count': stab['required_count'],
+            'threshold': stab['threshold'],
+            'is_stable': stab['state'] == 'stable',
         }
