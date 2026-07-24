@@ -1,0 +1,41 @@
+version: '3.8'
+
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: sign-language-backend
+    restart: unless-stopped
+    environment:
+      FLASK_APP: app.main
+      FLASK_DEBUG: 'False'
+      SECRET_KEY: sign-language-production-secret-key-2024
+    ports:
+      - "5000:5000"
+    networks:
+      - sign-language-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: sign-language-frontend
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - sign-language-network
+
+networks:
+  sign-language-network:
+    driver: bridge
