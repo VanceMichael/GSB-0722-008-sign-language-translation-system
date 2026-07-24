@@ -104,12 +104,23 @@
           </template>
           
           <div class="recognition-result">
-            <div v-if="currentResult" class="current-result">
-              <div class="result-value">{{ currentResult.value }}</div>
+            <div v-if="currentResult" :class="['current-result', isPending ? 'pending' : 'stable']">
+              <div class="result-value">
+                {{ displayValue }}
+                <span v-if="isPending" class="stability-badge pending-badge">识别中</span>
+                <span v-else class="stability-badge stable-badge">已确认</span>
+              </div>
               <div class="result-info">
                 <div class="description">{{ currentResult.description }}</div>
                 <div class="confidence">
                   置信度: {{ (currentResult.confidence * 100).toFixed(1) }}%
+                </div>
+                <div v-if="isPending && consensusRatio > 0" class="consensus-bar">
+                  <div class="consensus-label">稳定度: {{ (consensusRatio * 100).toFixed(0) }}%</div>
+                  <div class="consensus-track">
+                    <div class="consensus-fill" :style="{ width: (consensusRatio * 100) + '%' }"></div>
+                    <div class="consensus-threshold" :style="{ left: '70%' }"></div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -121,10 +132,10 @@
             </div>
             
             <div class="sentence-section">
-              <div class="section-title">已识别文本</div>
+              <div class="section-title">已识别文本（仅包含稳定结果）</div>
               <div class="sentence-display">
                 <span :class="['sentence-text', !hasSentence ? 'empty' : '']">
-                  {{ hasSentence ? sentence : '暂无识别结果' }}
+                  {{ hasSentence ? sentence : '暂无稳定识别结果' }}
                 </span>
               </div>
             </div>
@@ -173,11 +184,22 @@ const showAnnotatedFrame = ref(false)
 
 const mode = computed(() => gestureStore.mode)
 const isRunning = computed(() => gestureStore.isRunning)
+const sessionId = computed(() => gestureStore.sessionId)
 const currentResult = computed(() => gestureStore.currentResult)
 const sentence = computed(() => gestureStore.sentence)
 const hasSentence = computed(() => gestureStore.hasSentence)
 const handsData = computed(() => gestureStore.handsData)
 const annotatedFrame = computed(() => gestureStore.annotatedFrame)
+const isStable = computed(() => gestureStore.isStable)
+const isPending = computed(() => gestureStore.isPending)
+const pendingValue = computed(() => gestureStore.pendingValue)
+const stableValue = computed(() => gestureStore.stableValue)
+const consensusRatio = computed(() => gestureStore.consensusRatio)
+const displayValue = computed(() => {
+  if (isStable.value && stableValue.value) return stableValue.value
+  if (pendingValue.value) return pendingValue.value
+  return currentResult.value?.value || '?'
+})
 
 const getFingerName = (finger) => {
   const names = {
@@ -191,8 +213,9 @@ const getFingerName = (finger) => {
 }
 
 const handleModeChange = async (newMode) => {
+  if (!sessionId.value) return
   try {
-    await signLanguageApi.setMode(newMode)
+    await signLanguageApi.setMode(newMode, sessionId.value)
     gestureStore.setMode(newMode)
     ElMessage.success(`已切换到${newMode === 'static' ? '静态字母' : '动态词汇'}模式`)
   } catch (error) {
@@ -202,7 +225,7 @@ const handleModeChange = async (newMode) => {
 
 const toggleCamera = async () => {
   if (isRunning.value) {
-    stopRecognition()
+    await stopRecognition()
   } else {
     await startRecognition()
   }
@@ -223,10 +246,14 @@ const startRecognition = async () => {
       videoElement.value.srcObject = stream.value
     }
     
+    gestureStore.generateSessionId()
+    gestureStore.resetLocalState()
+    
     cameraActive.value = true
+    showAnnotatedFrame.value = false
     gestureStore.setRunning(true)
     
-    ElMessage.success('摄像头已开启，开始识别')
+    ElMessage.success('摄像头已开启，开始新会话识别')
     
     processFrames()
   } catch (error) {
@@ -235,10 +262,18 @@ const startRecognition = async () => {
   }
 }
 
-const stopRecognition = () => {
+const stopRecognition = async () => {
   if (animationFrameId.value) {
     cancelAnimationFrame(animationFrameId.value)
     animationFrameId.value = null
+  }
+  
+  if (sessionId.value) {
+    try {
+      await signLanguageApi.endSession(sessionId.value)
+    } catch (e) {
+      // ignore cleanup errors
+    }
   }
   
   if (stream.value) {
@@ -253,14 +288,13 @@ const stopRecognition = () => {
   cameraActive.value = false
   showAnnotatedFrame.value = false
   gestureStore.setRunning(false)
-  gestureStore.setHandsData([])
-  gestureStore.setAnnotatedFrame(null)
+  gestureStore.resetLocalState()
   
-  ElMessage.info('摄像头已关闭')
+  ElMessage.info('摄像头已关闭，会话已结束')
 }
 
 const processFrames = async () => {
-  if (!isRunning.value || !videoElement.value || !canvasElement.value) return
+  if (!isRunning.value || !videoElement.value || !canvasElement.value || !sessionId.value) return
   
   const video = videoElement.value
   const canvas = canvasElement.value
@@ -275,23 +309,25 @@ const processFrames = async () => {
     const frameData = canvas.toDataURL('image/jpeg', 0.7)
     
     try {
-      const result = await signLanguageApi.processFrame(frameData, mode.value)
+      const result = await signLanguageApi.processFrame(frameData, sessionId.value, mode.value)
       
       if (result.success) {
         gestureStore.setHandsData(result.tracking.hands)
         gestureStore.setAnnotatedFrame(result.annotated_frame)
         showAnnotatedFrame.value = true
         
-        if (result.recognition.success && result.recognition.result) {
+        gestureStore.setStability(result.recognition)
+        
+        if (result.recognition.result) {
           const newResult = result.recognition.result
           
           if (!gestureStore.currentResult || 
               gestureStore.currentResult.value !== newResult.value) {
             gestureStore.setCurrentResult(newResult)
           }
-          
-          gestureStore.setSentence(result.recognition.sentence)
         }
+        
+        gestureStore.setSentence(result.recognition.sentence)
       }
     } catch (error) {
       console.error('处理帧失败:', error)
@@ -302,8 +338,9 @@ const processFrames = async () => {
 }
 
 const handleClear = async () => {
+  if (!sessionId.value) return
   try {
-    await signLanguageApi.clearSentence()
+    await signLanguageApi.clearSentence(sessionId.value)
     gestureStore.clearSentence()
     ElMessage.success('已清空识别结果')
   } catch (error) {
@@ -417,6 +454,17 @@ onUnmounted(() => {
       border-radius: 12px;
       color: white;
       margin-bottom: 20px;
+      transition: all 0.3s ease;
+      
+      &.pending {
+        background: linear-gradient(135deg, #E6A23C 0%, #F56C6C 100%);
+        opacity: 0.9;
+      }
+      
+      &.stable {
+        background: linear-gradient(135deg, #409EFF 0%, #67C23A 100%);
+        animation: stablePulse 0.5s ease-out;
+      }
       
       &.empty-result {
         flex-direction: column;
@@ -437,6 +485,28 @@ onUnmounted(() => {
         font-size: 56px;
         font-weight: bold;
         text-shadow: 0 2px 10px rgba(0, 0, 0, 0.2);
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        
+        .stability-badge {
+          font-size: 12px;
+          font-weight: 600;
+          padding: 4px 10px;
+          border-radius: 12px;
+          white-space: nowrap;
+          
+          &.pending-badge {
+            background: rgba(255, 255, 255, 0.25);
+            color: #fff;
+            animation: pulse 1.5s ease-in-out infinite;
+          }
+          
+          &.stable-badge {
+            background: rgba(255, 255, 255, 0.3);
+            color: #fff;
+          }
+        }
       }
       
       .result-info {
@@ -450,6 +520,40 @@ onUnmounted(() => {
         .confidence {
           font-size: 13px;
           opacity: 0.9;
+        }
+        
+        .consensus-bar {
+          margin-top: 8px;
+          
+          .consensus-label {
+            font-size: 12px;
+            opacity: 0.85;
+            margin-bottom: 4px;
+          }
+          
+          .consensus-track {
+            position: relative;
+            height: 6px;
+            background: rgba(255, 255, 255, 0.2);
+            border-radius: 3px;
+            overflow: visible;
+            
+            .consensus-fill {
+              height: 100%;
+              background: rgba(255, 255, 255, 0.7);
+              border-radius: 3px;
+              transition: width 0.3s ease;
+            }
+            
+            .consensus-threshold {
+              position: absolute;
+              top: -2px;
+              width: 2px;
+              height: 10px;
+              background: rgba(255, 255, 255, 0.9);
+              border-radius: 1px;
+            }
+          }
         }
       }
     }
@@ -519,5 +623,16 @@ onUnmounted(() => {
       }
     }
   }
+}
+
+@keyframes pulse {
+  0%, 100% { opacity: 0.7; }
+  50% { opacity: 1; }
+}
+
+@keyframes stablePulse {
+  0% { transform: scale(1); }
+  50% { transform: scale(1.03); }
+  100% { transform: scale(1); }
 }
 </style>
