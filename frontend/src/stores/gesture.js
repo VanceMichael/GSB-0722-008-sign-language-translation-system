@@ -9,10 +9,17 @@ export const useGestureStore = defineStore('gesture', () => {
   const sentence = ref('')
   const handsData = ref([])
   const annotatedFrame = ref(null)
+  // 会话稳定识别状态：来自后端 recognition.stability
+  const stability = ref(null)
 
   const hasResult = computed(() => currentResult.value !== null)
   const hasSentence = computed(() => sentence.value.length > 0)
   const handsCount = computed(() => handsData.value.length)
+  // 只有后端判定为 stable 时才是可正式发布的结果，否则只是瞬时猜测
+  const isStable = computed(() => stability.value?.status === 'stable')
+  const isPending = computed(
+    () => stability.value != null && stability.value.status === 'pending'
+  )
 
   function setMode(newMode) {
     mode.value = newMode
@@ -26,6 +33,10 @@ export const useGestureStore = defineStore('gesture', () => {
     currentResult.value = result
   }
 
+  function setStability(newStability) {
+    stability.value = newStability
+  }
+
   function setSentence(newSentence) {
     sentence.value = newSentence
   }
@@ -37,6 +48,7 @@ export const useGestureStore = defineStore('gesture', () => {
   function clearSentence() {
     sentence.value = ''
     currentResult.value = null
+    stability.value = null
   }
 
   function setHandsData(data) {
@@ -54,6 +66,7 @@ export const useGestureStore = defineStore('gesture', () => {
     sentence.value = ''
     handsData.value = []
     annotatedFrame.value = null
+    stability.value = null
   }
 
   async function speak(text) {
@@ -78,12 +91,16 @@ export const useGestureStore = defineStore('gesture', () => {
     sentence,
     handsData,
     annotatedFrame,
+    stability,
     hasResult,
     hasSentence,
     handsCount,
+    isStable,
+    isPending,
     setMode,
     setRunning,
     setCurrentResult,
+    setStability,
     setSentence,
     appendToSentence,
     clearSentence,

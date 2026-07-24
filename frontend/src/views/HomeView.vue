@@ -104,12 +104,31 @@
           </template>
           
           <div class="recognition-result">
-            <div v-if="currentResult" class="current-result">
+            <div
+              v-if="currentResult"
+              :class="['current-result', isStable ? 'stable' : 'pending']"
+            >
               <div class="result-value">{{ currentResult.value }}</div>
               <div class="result-info">
+                <div class="result-status">
+                  <span :class="['status-badge', isStable ? 'stable' : 'pending']">
+                    {{ isStable ? '已稳定' : '识别中…' }}
+                  </span>
+                </div>
                 <div class="description">{{ currentResult.description }}</div>
                 <div class="confidence">
                   置信度: {{ (currentResult.confidence * 100).toFixed(1) }}%
+                </div>
+                <div v-if="isPending && stability" class="stability-progress">
+                  <div class="progress-track">
+                    <div
+                      class="progress-fill"
+                      :style="{ width: stabilityProgress + '%' }"
+                    ></div>
+                  </div>
+                  <span class="progress-text">
+                    稳定进度 {{ stability.count }}/{{ stability.window }} 帧
+                  </span>
                 </div>
               </div>
             </div>
@@ -160,7 +179,7 @@
 import { ref, computed, onUnmounted, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useGestureStore } from '../stores/gesture'
-import { signLanguageApi } from '../utils/api'
+import { signLanguageApi, renewSessionId } from '../utils/api'
 
 const gestureStore = useGestureStore()
 
@@ -178,6 +197,15 @@ const sentence = computed(() => gestureStore.sentence)
 const hasSentence = computed(() => gestureStore.hasSentence)
 const handsData = computed(() => gestureStore.handsData)
 const annotatedFrame = computed(() => gestureStore.annotatedFrame)
+const stability = computed(() => gestureStore.stability)
+const isStable = computed(() => gestureStore.isStable)
+const isPending = computed(() => gestureStore.isPending)
+// 稳定进度百分比（当前候选帧占比 / 所需占比），供 pending 状态展示
+const stabilityProgress = computed(() => {
+  const s = stability.value
+  if (!s || !s.required_ratio) return 0
+  return Math.min(100, Math.round((s.ratio / s.required_ratio) * 100))
+})
 
 const getFingerName = (finger) => {
   const names = {
@@ -225,7 +253,16 @@ const startRecognition = async () => {
     
     cameraActive.value = true
     gestureStore.setRunning(true)
-    
+
+    // 轮换本标签页的 session_id，并在后端开一个干净的新会话；
+    // 只影响当前用户，旧结果不带过来，也不触碰其他用户会话
+    renewSessionId()
+    try {
+      await signLanguageApi.startSession()
+    } catch (error) {
+      console.error('开始会话失败:', error)
+    }
+
     ElMessage.success('摄像头已开启，开始识别')
     
     processFrames()
@@ -255,7 +292,12 @@ const stopRecognition = () => {
   gestureStore.setRunning(false)
   gestureStore.setHandsData([])
   gestureStore.setAnnotatedFrame(null)
-  
+
+  // 回收后端会话，释放该用户的追踪资源（不影响其他用户）
+  signLanguageApi.endSession().catch((error) => {
+    console.error('结束会话失败:', error)
+  })
+
   ElMessage.info('摄像头已关闭')
 }
 
@@ -281,16 +323,30 @@ const processFrames = async () => {
         gestureStore.setHandsData(result.tracking.hands)
         gestureStore.setAnnotatedFrame(result.annotated_frame)
         showAnnotatedFrame.value = true
-        
-        if (result.recognition.success && result.recognition.result) {
-          const newResult = result.recognition.result
-          
-          if (!gestureStore.currentResult || 
+
+        const recognition = result.recognition
+        // 会话稳定状态：区分 pending（瞬时猜测）与 stable（可正式发布）
+        gestureStore.setStability(recognition.stability)
+
+        // recognition.result 是本帧的瞬时猜测，用于实时预览（可能是 pending）
+        if (recognition.result) {
+          const newResult = recognition.result
+          if (!gestureStore.currentResult ||
               gestureStore.currentResult.value !== newResult.value) {
             gestureStore.setCurrentResult(newResult)
           }
-          
-          gestureStore.setSentence(result.recognition.sentence)
+        } else {
+          gestureStore.setCurrentResult(null)
+        }
+
+        // recognition.success 表示已达到稳定结果，此时后端才写入正式句子
+        if (recognition.success) {
+          gestureStore.setSentence(recognition.sentence)
+
+          // 只有“本帧首次达成新的稳定值”才触发一次 TTS，避免重复播报
+          if (recognition.stability && recognition.stability.just_published) {
+            gestureStore.speak(recognition.stability.stable_value)
+          }
         }
       }
     } catch (error) {
@@ -417,7 +473,18 @@ onUnmounted(() => {
       border-radius: 12px;
       color: white;
       margin-bottom: 20px;
-      
+      transition: background 0.3s ease;
+
+      // pending：仍是瞬时猜测，尚未稳定，用中性/警示色，不触发 TTS
+      &.pending {
+        background: linear-gradient(135deg, #E6A23C 0%, #f0c78a 100%);
+      }
+
+      // stable：达到会话稳定，可正式发布，用成功色
+      &.stable {
+        background: linear-gradient(135deg, #409EFF 0%, #67C23A 100%);
+      }
+
       &.empty-result {
         flex-direction: column;
         background: linear-gradient(135deg, #909399 0%, #c0c4cc 100%);
@@ -441,7 +508,28 @@ onUnmounted(() => {
       
       .result-info {
         flex: 1;
-        
+
+        .result-status {
+          margin-bottom: 8px;
+
+          .status-badge {
+            display: inline-block;
+            padding: 2px 10px;
+            border-radius: 10px;
+            font-size: 12px;
+            font-weight: 600;
+            background: rgba(255, 255, 255, 0.25);
+
+            &.pending {
+              background: rgba(255, 255, 255, 0.3);
+            }
+
+            &.stable {
+              background: rgba(255, 255, 255, 0.35);
+            }
+          }
+        }
+
         .description {
           font-size: 15px;
           margin-bottom: 8px;
@@ -450,6 +538,31 @@ onUnmounted(() => {
         .confidence {
           font-size: 13px;
           opacity: 0.9;
+        }
+
+        .stability-progress {
+          margin-top: 10px;
+
+          .progress-track {
+            height: 6px;
+            border-radius: 3px;
+            background: rgba(255, 255, 255, 0.3);
+            overflow: hidden;
+
+            .progress-fill {
+              height: 100%;
+              background: #fff;
+              border-radius: 3px;
+              transition: width 0.2s ease;
+            }
+          }
+
+          .progress-text {
+            display: inline-block;
+            margin-top: 4px;
+            font-size: 12px;
+            opacity: 0.9;
+          }
         }
       }
     }

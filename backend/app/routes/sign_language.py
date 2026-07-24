@@ -2,14 +2,25 @@ import base64
 import numpy as np
 import cv2
 from flask import Blueprint, request, jsonify
-from app.services.hand_tracking import HandTrackingService
-from app.services.sign_recognition import SignRecognitionService
+from app.services.session_manager import session_manager
 
 
 sign_language_bp = Blueprint('sign_language', __name__)
 
-hand_tracking_service = HandTrackingService()
-sign_recognition_service = SignRecognitionService()
+
+def _get_session_id(data=None):
+    """从请求中解析当前用户的 session_id：优先 body，其次 header/query。
+
+    每个用户在前端生成一个唯一 session_id 并在所有请求中携带，
+    以此隔离各自的识别过程。缺省回退到 'default'（单用户场景）。
+    """
+    if data and isinstance(data, dict) and data.get('session_id'):
+        return data['session_id']
+    return (
+        request.headers.get('X-Session-Id')
+        or request.args.get('session_id')
+        or 'default'
+    )
 
 
 @sign_language_bp.route('/process-frame', methods=['POST'])
@@ -25,7 +36,12 @@ def process_frame():
         
         frame_data = data['frame']
         mode = data.get('mode', 'static')
-        
+
+        # 取当前用户自己的会话，帧只在该会话内处理，互不干扰
+        session = session_manager.get_session(_get_session_id(data))
+        hand_tracking_service = session.hand_tracking
+        sign_recognition_service = session.sign_recognition
+
         if mode in ['static', 'dynamic']:
             sign_recognition_service.set_mode(mode)
         
@@ -75,7 +91,8 @@ def process_frame():
                 'mode': recognition_result['mode'],
                 'success': recognition_result['success'],
                 'result': recognition_result['result'],
-                'sentence': recognition_result['sentence']
+                'sentence': recognition_result['sentence'],
+                'stability': recognition_result['stability']
             },
             'annotated_frame': f'data:image/jpeg;base64,{annotated_frame_base64}'
         }
@@ -100,8 +117,10 @@ def set_mode():
                 'success': False,
                 'message': '无效的模式，必须是 static 或 dynamic'
             }), 400
-        
-        sign_recognition_service.set_mode(mode)
+
+        # 只切换当前用户会话的模式
+        session = session_manager.get_session(_get_session_id(data))
+        session.sign_recognition.set_mode(mode)
         
         return jsonify({
             'success': True,
@@ -118,7 +137,9 @@ def set_mode():
 @sign_language_bp.route('/clear-sentence', methods=['POST'])
 def clear_sentence():
     try:
-        sign_recognition_service.clear_sentence()
+        # 只清空当前用户会话的结果
+        session = session_manager.get_session(_get_session_id(request.get_json(silent=True)))
+        session.sign_recognition.clear_sentence()
         
         return jsonify({
             'success': True,
@@ -132,9 +153,47 @@ def clear_sentence():
         }), 500
 
 
+@sign_language_bp.route('/start-session', methods=['POST'])
+def start_session():
+    try:
+        # 开始新会话：只重建当前用户的会话，旧结果不带过来，也不影响其他用户
+        session_manager.start_session(_get_session_id(request.get_json(silent=True)))
+
+        return jsonify({
+            'success': True,
+            'message': '已开始新的识别会话'
+        })
+
+    except Exception as e:
+        return jsonify({
+            'success': False,
+            'message': f'开始会话时发生错误: {str(e)}'
+        }), 500
+
+
+@sign_language_bp.route('/end-session', methods=['POST'])
+def end_session():
+    try:
+        # 结束并回收当前用户会话（如停止识别时调用），释放追踪资源
+        session_manager.end_session(_get_session_id(request.get_json(silent=True)))
+
+        return jsonify({
+            'success': True,
+            'message': '会话已结束'
+        })
+
+    except Exception as e:
+        return jsonify({
+            'success': False,
+            'message': f'结束会话时发生错误: {str(e)}'
+        }), 500
+
+
 @sign_language_bp.route('/status', methods=['GET'])
 def get_status():
     try:
+        session = session_manager.get_session(_get_session_id())
+        sign_recognition_service = session.sign_recognition
         return jsonify({
             'success': True,
             'status': {
