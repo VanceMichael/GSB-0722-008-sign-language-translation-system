@@ -104,27 +104,46 @@
           </template>
           
           <div class="recognition-result">
-            <div v-if="currentResult" class="current-result">
-              <div class="result-value">{{ currentResult.value }}</div>
-              <div class="result-info">
-                <div class="description">{{ currentResult.description }}</div>
-                <div class="confidence">
-                  置信度: {{ (currentResult.confidence * 100).toFixed(1) }}%
-                </div>
-              </div>
-            </div>
-            <div v-else class="current-result empty-result">
+            <div v-if="isIdle" class="current-result empty-result">
               <div class="empty-icon">
                 <el-icon size="48"><Hand /></el-icon>
               </div>
               <div class="empty-text">请做出手势进行识别</div>
+            </div>
+            <div v-else :class="['current-result', resultClass]">
+              <div class="result-main">
+                <div class="result-value">{{ displayValue }}</div>
+                <div class="result-info">
+                  <div class="description">{{ displayDescription }}</div>
+                  <div v-if="stabilityState === 'stable'" class="confidence">
+                    置信度: {{ (stableConfidence * 100).toFixed(1) }}%
+                    · 帧一致率: {{ (topRatio * 100).toFixed(0) }}% ({{ topCount }}/{{ windowSize }})
+                  </div>
+                  <div v-else class="confidence pending">
+                    <el-icon class="is-loading"><Loading /></el-icon>
+                    识别中… {{ topCount }}/{{ requiredCount }} 帧一致
+                    ({{ (topRatio * 100).toFixed(0) }}%)
+                  </div>
+                </div>
+              </div>
+              <div :class="['stability-badge', stabilityState]">
+                {{ stabilityLabel }}
+              </div>
+              <div v-if="stabilityState === 'pending'" class="stability-progress">
+                <div class="progress-bar">
+                  <div
+                    class="progress-fill"
+                    :style="{ width: progressPercent + '%' }"
+                  ></div>
+                </div>
+              </div>
             </div>
             
             <div class="sentence-section">
               <div class="section-title">已识别文本</div>
               <div class="sentence-display">
                 <span :class="['sentence-text', !hasSentence ? 'empty' : '']">
-                  {{ hasSentence ? sentence : '暂无识别结果' }}
+                  {{ hasSentence ? sentence : '暂无稳定识别结果' }}
                 </span>
               </div>
             </div>
@@ -178,6 +197,46 @@ const sentence = computed(() => gestureStore.sentence)
 const hasSentence = computed(() => gestureStore.hasSentence)
 const handsData = computed(() => gestureStore.handsData)
 const annotatedFrame = computed(() => gestureStore.annotatedFrame)
+const sessionId = computed(() => gestureStore.sessionId)
+const stabilityState = computed(() => gestureStore.stability.state)
+const topSign = computed(() => gestureStore.stability.topSign)
+const instantGuess = computed(() => gestureStore.stability.instantGuess)
+const stableValue = computed(() => gestureStore.stability.stableValue)
+const stableConfidence = computed(() => gestureStore.stability.stableConfidence)
+const topCount = computed(() => gestureStore.stability.topCount)
+const topRatio = computed(() => gestureStore.stability.topRatio)
+const requiredCount = computed(() => gestureStore.stability.requiredCount)
+const windowSize = computed(() => gestureStore.stability.windowSize)
+const isIdle = computed(() => gestureStore.stability.state === 'idle')
+
+const displayValue = computed(() => {
+  if (stabilityState.value === 'stable') return stableValue.value || ''
+  if (stabilityState.value === 'pending') return topSign.value || instantGuess.value || '?'
+  return ''
+})
+
+const displayDescription = computed(() => {
+  if (stabilityState.value === 'stable') return currentResult.value?.description || ''
+  if (stabilityState.value === 'pending') return '瞬时猜测，请保持手势至确认'
+  return ''
+})
+
+const resultClass = computed(() => {
+  if (stabilityState.value === 'stable') return 'stable'
+  if (stabilityState.value === 'pending') return 'pending'
+  return 'empty-result'
+})
+
+const stabilityLabel = computed(() => {
+  if (stabilityState.value === 'stable') return '已稳定'
+  if (stabilityState.value === 'pending') return '待定'
+  return '待检测'
+})
+
+const progressPercent = computed(() => {
+  const req = requiredCount.value || 7
+  return Math.min(100, (topCount.value / req) * 100)
+})
 
 const getFingerName = (finger) => {
   const names = {
@@ -192,8 +251,9 @@ const getFingerName = (finger) => {
 
 const handleModeChange = async (newMode) => {
   try {
-    await signLanguageApi.setMode(newMode)
+    await signLanguageApi.setMode(newMode, sessionId.value)
     gestureStore.setMode(newMode)
+    gestureStore.clearStability()
     ElMessage.success(`已切换到${newMode === 'static' ? '静态字母' : '动态词汇'}模式`)
   } catch (error) {
     console.error('切换模式失败:', error)
@@ -225,6 +285,18 @@ const startRecognition = async () => {
     
     cameraActive.value = true
     gestureStore.setRunning(true)
+    gestureStore.clearStability()
+    gestureStore.setSentence('')
+    
+    try {
+      const startRes = await signLanguageApi.startSession()
+      if (startRes && startRes.session_id) {
+        gestureStore.setSessionId(startRes.session_id)
+      }
+    } catch (startError) {
+      console.warn('创建会话失败，将由首帧自动建立:', startError)
+      gestureStore.clearSessionId()
+    }
     
     ElMessage.success('摄像头已开启，开始识别')
     
@@ -255,6 +327,8 @@ const stopRecognition = () => {
   gestureStore.setRunning(false)
   gestureStore.setHandsData([])
   gestureStore.setAnnotatedFrame(null)
+  gestureStore.clearStability()
+  gestureStore.clearSessionId()
   
   ElMessage.info('摄像头已关闭')
 }
@@ -275,23 +349,19 @@ const processFrames = async () => {
     const frameData = canvas.toDataURL('image/jpeg', 0.7)
     
     try {
-      const result = await signLanguageApi.processFrame(frameData, mode.value)
+      const result = await signLanguageApi.processFrame(frameData, mode.value, sessionId.value)
       
       if (result.success) {
+        if (result.session_id && result.session_id !== sessionId.value) {
+          gestureStore.setSessionId(result.session_id)
+        }
         gestureStore.setHandsData(result.tracking.hands)
         gestureStore.setAnnotatedFrame(result.annotated_frame)
         showAnnotatedFrame.value = true
         
-        if (result.recognition.success && result.recognition.result) {
-          const newResult = result.recognition.result
-          
-          if (!gestureStore.currentResult || 
-              gestureStore.currentResult.value !== newResult.value) {
-            gestureStore.setCurrentResult(newResult)
-          }
-          
-          gestureStore.setSentence(result.recognition.sentence)
-        }
+        const recog = result.recognition
+        gestureStore.setStability(recog.stability, recog.success ? recog.result : null)
+        gestureStore.setSentence(recog.sentence)
       }
     } catch (error) {
       console.error('处理帧失败:', error)
@@ -303,7 +373,7 @@ const processFrames = async () => {
 
 const handleClear = async () => {
   try {
-    await signLanguageApi.clearSentence()
+    await signLanguageApi.clearSentence(sessionId.value)
     gestureStore.clearSentence()
     ElMessage.success('已清空识别结果')
   } catch (error) {
@@ -417,6 +487,7 @@ onUnmounted(() => {
       border-radius: 12px;
       color: white;
       margin-bottom: 20px;
+      position: relative;
       
       &.empty-result {
         flex-direction: column;
@@ -433,14 +504,38 @@ onUnmounted(() => {
         }
       }
       
+      &.pending {
+        background: linear-gradient(135deg, #E6A23C 0%, #f7c968 100%);
+        opacity: 0.92;
+      }
+      
+      &.stable {
+        background: linear-gradient(135deg, #409EFF 0%, #67C23A 100%);
+      }
+      
+      .result-main {
+        display: flex;
+        align-items: center;
+        gap: 20px;
+        flex: 1;
+        min-width: 0;
+      }
+      
       .result-value {
         font-size: 56px;
         font-weight: bold;
         text-shadow: 0 2px 10px rgba(0, 0, 0, 0.2);
+        transition: all 0.2s ease;
+      }
+      
+      &.pending .result-value {
+        font-size: 44px;
+        opacity: 0.75;
       }
       
       .result-info {
         flex: 1;
+        min-width: 0;
         
         .description {
           font-size: 15px;
@@ -449,7 +544,58 @@ onUnmounted(() => {
         
         .confidence {
           font-size: 13px;
-          opacity: 0.9;
+          opacity: 0.92;
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          
+          &.pending {
+            opacity: 0.95;
+          }
+        }
+      }
+      
+      .stability-badge {
+        padding: 4px 12px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 600;
+        background: rgba(255, 255, 255, 0.25);
+        border: 1px solid rgba(255, 255, 255, 0.5);
+        white-space: nowrap;
+        
+        &.stable {
+          background: rgba(103, 194, 58, 0.35);
+          border-color: rgba(255, 255, 255, 0.7);
+        }
+        
+        &.pending {
+          background: rgba(230, 162, 60, 0.45);
+        }
+        
+        &.idle {
+          background: rgba(144, 147, 153, 0.35);
+        }
+      }
+      
+      .stability-progress {
+        position: absolute;
+        left: 20px;
+        right: 20px;
+        bottom: 10px;
+        
+        .progress-bar {
+          height: 4px;
+          background: rgba(255, 255, 255, 0.25);
+          border-radius: 2px;
+          overflow: hidden;
+          
+          .progress-fill {
+            height: 100%;
+            background: rgba(255, 255, 255, 0.9);
+            border-radius: 2px;
+            transition: width 0.15s ease;
+          }
         }
       }
     }

@@ -30,7 +30,7 @@ def get_learning_content():
 @learning_bp.route('/letters', methods=['GET'])
 def get_all_letters():
     try:
-        letters = sign_recognition_service.static_recognizer.get_all_letters()
+        letters = sign_recognition_service.get_all_letters()
         
         return jsonify({
             'success': True,
@@ -48,7 +48,7 @@ def get_all_letters():
 @learning_bp.route('/letters/<char>', methods=['GET'])
 def get_letter_detail(char):
     try:
-        letters = sign_recognition_service.static_recognizer.get_all_letters()
+        letters = sign_recognition_service.get_all_letters()
         
         letter = next((l for l in letters if l['char'].upper() == char.upper()), None)
         
@@ -73,7 +73,7 @@ def get_letter_detail(char):
 @learning_bp.route('/words', methods=['GET'])
 def get_all_words():
     try:
-        words = sign_recognition_service.dynamic_recognizer.get_all_words()
+        words = sign_recognition_service.get_all_words()
         
         word_types = {}
         for word in words:
@@ -99,7 +99,7 @@ def get_all_words():
 @learning_bp.route('/words/<word>', methods=['GET'])
 def get_word_detail(word):
     try:
-        words = sign_recognition_service.dynamic_recognizer.get_all_words()
+        words = sign_recognition_service.get_all_words()
         
         word_detail = next((w for w in words if w['word'] == word), None)
         
@@ -124,7 +124,7 @@ def get_word_detail(word):
 @learning_bp.route('/categories', methods=['GET'])
 def get_categories():
     try:
-        words = sign_recognition_service.dynamic_recognizer.get_all_words()
+        words = sign_recognition_service.get_all_words()
         
         categories = {}
         for word in words:

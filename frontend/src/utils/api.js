@@ -21,23 +21,40 @@ api.interceptors.response.use(
 )
 
 export const signLanguageApi = {
-  processFrame: (frame, mode = 'static') => {
+  startSession: () => {
+    return api.post('/sign-language/start-session', {})
+  },
+
+  processFrame: (frame, mode = 'static', sessionId = null) => {
     return api.post('/sign-language/process-frame', {
       frame,
-      mode
+      mode,
+      ...(sessionId ? { session_id: sessionId } : {})
     })
   },
 
-  setMode: (mode) => {
-    return api.post('/sign-language/set-mode', { mode })
+  setMode: (mode, sessionId = null) => {
+    return api.post('/sign-language/set-mode', {
+      mode,
+      ...(sessionId ? { session_id: sessionId } : {})
+    })
   },
 
-  clearSentence: () => {
-    return api.post('/sign-language/clear-sentence')
+  clearSentence: (sessionId = null) => {
+    return api.post('/sign-language/clear-sentence', {
+      ...(sessionId ? { session_id: sessionId } : {})
+    })
   },
 
-  getStatus: () => {
-    return api.get('/sign-language/status')
+  resetSession: (sessionId = null) => {
+    return api.post('/sign-language/reset-session', {
+      ...(sessionId ? { session_id: sessionId } : {})
+    })
+  },
+
+  getStatus: (sessionId = null) => {
+    const config = sessionId ? { params: { session_id: sessionId } } : {}
+    return api.get('/sign-language/status', config)
   }
 }
 

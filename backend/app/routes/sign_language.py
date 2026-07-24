@@ -12,6 +12,32 @@ hand_tracking_service = HandTrackingService()
 sign_recognition_service = SignRecognitionService()
 
 
+def _extract_session_id():
+    session_id = None
+    if request.method == 'GET':
+        session_id = request.args.get('session_id')
+    else:
+        data = request.get_json(silent=True) or {}
+        session_id = data.get('session_id')
+    return session_id if isinstance(session_id, str) and session_id else None
+
+
+@sign_language_bp.route('/start-session', methods=['POST'])
+def start_session():
+    try:
+        session_id = sign_recognition_service.start_session()
+        return jsonify({
+            'success': True,
+            'session_id': session_id,
+            'message': '会话已创建'
+        })
+    except Exception as e:
+        return jsonify({
+            'success': False,
+            'message': f'创建会话时发生错误: {str(e)}'
+        }), 500
+
+
 @sign_language_bp.route('/process-frame', methods=['POST'])
 def process_frame():
     try:
@@ -23,11 +49,12 @@ def process_frame():
                 'message': '缺少帧数据'
             }), 400
         
+        session_id = _extract_session_id()
         frame_data = data['frame']
         mode = data.get('mode', 'static')
         
         if mode in ['static', 'dynamic']:
-            sign_recognition_service.set_mode(mode)
+            session_id = sign_recognition_service.set_mode(session_id, mode)
         
         try:
             frame_bytes = base64.b64decode(frame_data.split(',')[1] if ',' in frame_data else frame_data)
@@ -49,15 +76,18 @@ def process_frame():
             hand_features = hand_tracking_service.get_hand_features_vector(primary_hand)
         
         recognition_result = sign_recognition_service.process_frame(
-            hand_features, 
-            primary_hand
+            session_id,
+            hand_features,
+            primary_hand,
         )
+        session_id = recognition_result.get('session_id', session_id)
         
         _, buffer = cv2.imencode('.jpg', tracking_result['annotated_frame'])
         annotated_frame_base64 = base64.b64encode(buffer).decode('utf-8')
         
         response = {
             'success': True,
+            'session_id': session_id,
             'tracking': {
                 'hands_count': tracking_result['count'],
                 'hands': [
@@ -75,7 +105,8 @@ def process_frame():
                 'mode': recognition_result['mode'],
                 'success': recognition_result['success'],
                 'result': recognition_result['result'],
-                'sentence': recognition_result['sentence']
+                'sentence': recognition_result['sentence'],
+                'stability': recognition_result['stability'],
             },
             'annotated_frame': f'data:image/jpeg;base64,{annotated_frame_base64}'
         }
@@ -92,8 +123,9 @@ def process_frame():
 @sign_language_bp.route('/set-mode', methods=['POST'])
 def set_mode():
     try:
-        data = request.get_json()
+        data = request.get_json(silent=True) or {}
         mode = data.get('mode', 'static')
+        session_id = data.get('session_id')
         
         if mode not in ['static', 'dynamic']:
             return jsonify({
@@ -101,10 +133,11 @@ def set_mode():
                 'message': '无效的模式，必须是 static 或 dynamic'
             }), 400
         
-        sign_recognition_service.set_mode(mode)
+        session_id = sign_recognition_service.set_mode(session_id, mode)
         
         return jsonify({
             'success': True,
+            'session_id': session_id,
             'message': f'模式已切换为: {mode}'
         })
     
@@ -118,10 +151,12 @@ def set_mode():
 @sign_language_bp.route('/clear-sentence', methods=['POST'])
 def clear_sentence():
     try:
-        sign_recognition_service.clear_sentence()
+        session_id = _extract_session_id()
+        session_id = sign_recognition_service.clear_sentence(session_id)
         
         return jsonify({
             'success': True,
+            'session_id': session_id,
             'message': '句子已清空'
         })
     
@@ -132,16 +167,39 @@ def clear_sentence():
         }), 500
 
 
+@sign_language_bp.route('/reset-session', methods=['POST'])
+def reset_session():
+    try:
+        session_id = _extract_session_id()
+        session_id = sign_recognition_service.reset_session(session_id)
+        
+        return jsonify({
+            'success': True,
+            'session_id': session_id,
+            'message': '会话识别状态已重置'
+        })
+    
+    except Exception as e:
+        return jsonify({
+            'success': False,
+            'message': f'重置会话时发生错误: {str(e)}'
+        }), 500
+
+
 @sign_language_bp.route('/status', methods=['GET'])
 def get_status():
     try:
+        session_id = _extract_session_id()
+        status_info = sign_recognition_service.get_status(session_id)
         return jsonify({
             'success': True,
             'status': {
                 'hand_tracking_service': 'available',
                 'sign_recognition_service': 'available',
-                'current_mode': sign_recognition_service.mode,
-                'current_sentence': ''.join(sign_recognition_service.current_sentence)
+                'session_id': status_info['session_id'],
+                'current_mode': status_info['current_mode'],
+                'current_sentence': status_info['current_sentence'],
+                'stability': status_info['stability'],
             }
         })
     
