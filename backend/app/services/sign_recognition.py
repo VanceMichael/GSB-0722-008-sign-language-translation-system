@@ -1,8 +1,81 @@
+import threading
 import numpy as np
 from typing import List, Dict, Any, Optional
-from collections import deque
+from collections import deque, Counter
 import joblib
 import os
+
+
+class SessionStabilityTracker:
+    def __init__(self, window_size: int = 10, threshold: float = 0.7):
+        self.window_size = window_size
+        self.threshold = threshold
+        self.frame_window = deque(maxlen=window_size)
+        self.last_stable_value: Optional[str] = None
+
+    def reset(self):
+        self.frame_window.clear()
+        self.last_stable_value = None
+
+    def add_frame(self, raw_value: Optional[str]) -> Dict[str, Any]:
+        self.frame_window.append(raw_value)
+
+        window_len = len(self.frame_window)
+        valid_frames = [v for v in self.frame_window if v is not None]
+
+        if window_len < self.window_size:
+            pending_dominant = None
+            dominant_count = 0
+            if valid_frames:
+                c = Counter(valid_frames)
+                pending_dominant, dominant_count = c.most_common(1)[0]
+            return {
+                'stability_status': 'pending',
+                'pending_value': pending_dominant or raw_value,
+                'stable_value': self.last_stable_value,
+                'consensus_ratio': round(dominant_count / self.window_size, 3),
+                'window_filled': False,
+                'is_new_stable': False,
+                'should_commit': False,
+                'commit_value': None
+            }
+
+        counts = Counter(valid_frames)
+        dominant_value, dominant_count = counts.most_common(1)[0] if counts else (None, 0)
+        consensus_ratio = dominant_count / self.window_size
+
+        is_new_stable = False
+        should_commit = False
+        commit_value = None
+
+        if consensus_ratio >= self.threshold and dominant_value is not None:
+            if dominant_value != self.last_stable_value:
+                is_new_stable = True
+                should_commit = True
+                commit_value = dominant_value
+                self.last_stable_value = dominant_value
+
+            return {
+                'stability_status': 'stable',
+                'pending_value': dominant_value,
+                'stable_value': self.last_stable_value,
+                'consensus_ratio': round(consensus_ratio, 3),
+                'window_filled': True,
+                'is_new_stable': is_new_stable,
+                'should_commit': should_commit,
+                'commit_value': commit_value
+            }
+        else:
+            return {
+                'stability_status': 'pending',
+                'pending_value': dominant_value if dominant_value is not None else raw_value,
+                'stable_value': self.last_stable_value,
+                'consensus_ratio': round(consensus_ratio, 3),
+                'window_filled': True,
+                'is_new_stable': False,
+                'should_commit': False,
+                'commit_value': None
+            }
 
 
 class StaticSignRecognizer:
@@ -141,6 +214,7 @@ class StaticSignRecognizer:
             return {
                 'success': False,
                 'sign': None,
+                'raw_sign': None,
                 'confidence': 0.0,
                 'message': '没有足够的手部数据'
             }
@@ -165,24 +239,29 @@ class StaticSignRecognizer:
         
         self.prediction_history.append(best_match)
         
-        smoothed_sign = self._smooth_prediction()
-        
         if best_confidence < self.config['static_threshold']:
             return {
                 'success': False,
                 'sign': None,
+                'raw_sign': None,
                 'confidence': best_confidence,
                 'message': '置信度低于阈值'
             }
+
+        smoothed_sign = self._smooth_prediction()
         
         return {
             'success': True,
             'sign': smoothed_sign,
+            'raw_sign': best_match,
             'confidence': best_confidence,
             'type': 'letter',
-            'description': self.sign_database.get(smoothed_sign, {}).get('description', ''),
-            'audio_text': smoothed_sign
+            'description': self.sign_database.get(best_match, {}).get('description', ''),
+            'audio_text': best_match
         }
+    
+    def reset(self):
+        self.prediction_history.clear()
     
     def _calculate_finger_match(
         self, 
@@ -487,72 +566,186 @@ class SignRecognitionService:
             self.config.get('dynamic_config', {})
         )
         
+        stability_config = self.config.get('stability_config', {})
+        self.static_stability = SessionStabilityTracker(
+            window_size=stability_config.get('static_window_size', 10),
+            threshold=stability_config.get('static_threshold', 0.7)
+        )
+        self.dynamic_stability = SessionStabilityTracker(
+            window_size=stability_config.get('dynamic_window_size', 1),
+            threshold=stability_config.get('dynamic_threshold', 1.0)
+        )
+        
         self.mode = 'static'
-        self.current_sentence = []
-        self.sentence_buffer = []
+        self.current_sentence: List[str] = []
     
     def set_mode(self, mode: str) -> None:
-        if mode in ['static', 'dynamic']:
+        if mode in ['static', 'dynamic'] and mode != self.mode:
             self.mode = mode
             self.dynamic_recognizer.reset()
+            self.static_recognizer.reset()
+            self.static_stability.reset()
+            self.dynamic_stability.reset()
     
     def process_frame(
         self, 
         hand_features: np.ndarray, 
         hand_data: Dict
     ) -> Dict[str, Any]:
-        result = {
-            'mode': self.mode,
-            'success': False,
-            'result': None,
-            'sentence': ''.join(self.current_sentence)
-        }
-        
+        raw_value = None
+        result_obj = None
+        recog_success = False
+
         if self.mode == 'static':
             recognition = self.static_recognizer.recognize(hand_features, hand_data)
-            if recognition['success']:
-                result['success'] = True
-                result['result'] = {
+            if recognition['success'] and recognition.get('raw_sign') is not None:
+                recog_success = True
+                raw_value = recognition['raw_sign']
+                result_obj = {
                     'type': 'letter',
-                    'value': recognition['sign'],
+                    'value': recognition['raw_sign'],
                     'confidence': recognition['confidence'],
                     'description': recognition['description'],
                     'audio_text': recognition['audio_text']
                 }
-                self._update_sentence(recognition['sign'])
+            stability = self.static_stability.add_frame(raw_value if recog_success else None)
         else:
             self.dynamic_recognizer.add_frame(hand_data)
             recognition = self.dynamic_recognizer.recognize()
-            if recognition['success']:
-                result['success'] = True
-                result['result'] = {
+            if recognition['success'] and recognition.get('word') is not None:
+                recog_success = True
+                raw_value = recognition['word']
+                result_obj = {
                     'type': 'word',
                     'value': recognition['word'],
                     'confidence': recognition['confidence'],
                     'description': recognition['description'],
                     'audio_text': recognition['audio_text']
                 }
-                self._update_sentence(recognition['word'])
                 self.dynamic_recognizer.reset()
-        
+            stability = self.dynamic_stability.add_frame(raw_value if recog_success else None)
+
+        if stability['should_commit'] and stability['commit_value']:
+            last = self.current_sentence[-1] if self.current_sentence else None
+            if stability['commit_value'] != last:
+                self.current_sentence.append(stability['commit_value'])
+
+        result = {
+            'mode': self.mode,
+            'success': recog_success,
+            'result': result_obj,
+            'stability_status': stability['stability_status'],
+            'pending_value': stability['pending_value'],
+            'stable_value': stability['stable_value'],
+            'consensus_ratio': stability['consensus_ratio'],
+            'window_filled': stability['window_filled'],
+            'is_new_stable': stability['is_new_stable'],
+            'sentence': ''.join(self.current_sentence)
+        }
+
         return result
-    
-    def _update_sentence(self, value: str) -> None:
-        if not self.sentence_buffer or self.sentence_buffer[-1] != value:
-            self.sentence_buffer.append(value)
-            
-            if len(self.sentence_buffer) >= 3:
-                if len(set(self.sentence_buffer[-3:])) == 1:
-                    if self.sentence_buffer[-1] != (self.current_sentence[-1] if self.current_sentence else None):
-                        self.current_sentence.append(value)
-                    self.sentence_buffer = []
     
     def clear_sentence(self) -> None:
         self.current_sentence = []
-        self.sentence_buffer = []
+        self.static_stability.reset()
+        self.dynamic_stability.reset()
+        self.static_recognizer.reset()
+        self.dynamic_recognizer.reset()
     
     def get_learning_content(self) -> Dict[str, List]:
         return {
             'letters': self.static_recognizer.get_all_letters(),
             'words': self.dynamic_recognizer.get_all_words()
         }
+
+
+class RecognitionSession:
+    def __init__(self, config: Dict = None):
+        from app.services.hand_tracking import HandTrackingService
+        self.config = config or {}
+        self.hand_tracking = HandTrackingService(
+            self.config.get('hand_tracking_config')
+        )
+        self.sign_recognition = SignRecognitionService(self.config)
+        self.created_at = __import__('time').time()
+
+    def process_frame(self, frame: np.ndarray) -> Dict[str, Any]:
+        tracking_result = self.hand_tracking.process_frame(frame)
+        hands_data = tracking_result['hands']
+        primary_hand = hands_data[0] if hands_data else None
+
+        hand_features = np.array([])
+        if primary_hand:
+            hand_features = self.hand_tracking.get_hand_features_vector(primary_hand)
+
+        recognition_result = self.sign_recognition.process_frame(
+            hand_features,
+            primary_hand
+        )
+
+        return {
+            'tracking': tracking_result,
+            'recognition': recognition_result,
+            'hands_data': hands_data,
+            'annotated_frame': tracking_result['annotated_frame']
+        }
+
+    def clear_sentence(self):
+        self.sign_recognition.clear_sentence()
+
+    def set_mode(self, mode: str):
+        self.sign_recognition.set_mode(mode)
+
+    def get_status(self) -> Dict[str, Any]:
+        return {
+            'hand_tracking_service': 'available',
+            'sign_recognition_service': 'available',
+            'current_mode': self.sign_recognition.mode,
+            'current_sentence': ''.join(self.sign_recognition.current_sentence),
+            'last_stable_value': self.sign_recognition.static_stability.last_stable_value
+                if self.sign_recognition.mode == 'static'
+                else self.sign_recognition.dynamic_stability.last_stable_value
+        }
+
+    def release(self):
+        self.hand_tracking.release()
+
+
+class SessionManager:
+    def __init__(self, config: Dict = None):
+        self.config = config or {}
+        self._sessions: Dict[str, RecognitionSession] = {}
+        self._lock = threading.Lock()
+
+    def get_session(self, session_id: str) -> RecognitionSession:
+        with self._lock:
+            if session_id not in self._sessions:
+                self._sessions[session_id] = RecognitionSession(self.config)
+            return self._sessions[session_id]
+
+    def end_session(self, session_id: str) -> bool:
+        with self._lock:
+            if session_id in self._sessions:
+                self._sessions[session_id].release()
+                del self._sessions[session_id]
+                return True
+            return False
+
+    def has_session(self, session_id: str) -> bool:
+        with self._lock:
+            return session_id in self._sessions
+
+    def cleanup_old_sessions(self, max_age_seconds: int = 3600) -> int:
+        import time
+        now = time.time()
+        removed = 0
+        with self._lock:
+            expired = [
+                sid for sid, sess in self._sessions.items()
+                if now - sess.created_at > max_age_seconds
+            ]
+            for sid in expired:
+                self._sessions[sid].release()
+                del self._sessions[sid]
+                removed += 1
+        return removed
