@@ -18,7 +18,11 @@ class Config:
         'static_threshold': 0.8,
         'dynamic_threshold': 0.7,
         'sequence_length': 30,
-        'smoothing_window': 5
+        'smoothing_window': 5,
+        # 会话稳定识别：最近 stability_window 帧里同一手势占比达到
+        # stability_ratio 才算“稳定”（可正式发布 / 触发 TTS）
+        'stability_window': 10,
+        'stability_ratio': 0.7
     }
     
     TTS_CONFIG = {

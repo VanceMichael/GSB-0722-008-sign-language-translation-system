@@ -475,6 +475,76 @@ class DynamicSignRecognizer:
         self.sequence_buffer.clear()
 
 
+class StabilitySession:
+    """会话级稳定识别追踪器。
+
+    维护最近若干帧的瞬时识别结果，只有当同一个手势在滑动窗口内
+    出现比例达到阈值时才判定为“稳定”。稳定之前的都只是瞬时猜测
+    （pending），不应触发 TTS 或写入正式句子。切换手势或开始新
+    会话时不会把旧会话的结果带过来。
+    """
+
+    def __init__(self, window: int = 10, ratio: float = 0.7):
+        self.window = window
+        self.ratio = ratio
+        self.history = deque(maxlen=window)
+        # 已经对外发布过的稳定手势，避免同一次稳定重复触发 TTS
+        self.published_value = None
+
+    def reset(self) -> None:
+        """开始新会话：清空历史，旧会话的稳定结果不再带过来。"""
+        self.history.clear()
+        self.published_value = None
+
+    def update(self, value: Optional[str]) -> Dict[str, Any]:
+        """吃进一帧的瞬时识别结果，返回当前会话稳定状态。
+
+        返回字段：
+          - status: 'pending' 或 'stable'
+          - stable_value: 稳定手势（未稳定时为 None）
+          - candidate: 窗口内出现最多的手势
+          - count / window: 候选帧数 / 窗口容量
+          - ratio: 候选占比
+          - required_ratio: 判定稳定所需比例
+          - just_published: 本帧是否首次达成新的稳定值（用于触发 TTS）
+        """
+        self.history.append(value)
+
+        from collections import Counter
+        counts = Counter(v for v in self.history if v is not None)
+
+        candidate = None
+        candidate_count = 0
+        if counts:
+            candidate, candidate_count = counts.most_common(1)[0]
+
+        # 占比按窗口容量计算：即使窗口还没填满，也要求足够多的一致帧
+        occurrence_ratio = candidate_count / self.window if self.window else 0.0
+        is_stable = candidate is not None and occurrence_ratio >= self.ratio
+
+        stable_value = candidate if is_stable else None
+
+        # 手势切换后旧的已发布值失效，重新允许新的稳定值发布
+        if stable_value != self.published_value:
+            self.published_value = None
+
+        just_published = False
+        if is_stable and stable_value != self.published_value:
+            self.published_value = stable_value
+            just_published = True
+
+        return {
+            'status': 'stable' if is_stable else 'pending',
+            'stable_value': stable_value,
+            'candidate': candidate,
+            'count': candidate_count,
+            'window': self.window,
+            'ratio': round(occurrence_ratio, 3),
+            'required_ratio': self.ratio,
+            'just_published': just_published
+        }
+
+
 class SignRecognitionService:
     def __init__(self, config: Dict = None):
         self.config = config or {}
@@ -490,11 +560,26 @@ class SignRecognitionService:
         self.mode = 'static'
         self.current_sentence = []
         self.sentence_buffer = []
+
+        # 会话稳定识别状态放在服务层，路由不持有跨请求可变状态
+        self.stability = StabilitySession(
+            window=self.config.get('stability_window', 10),
+            ratio=self.config.get('stability_ratio', 0.7)
+        )
     
     def set_mode(self, mode: str) -> None:
         if mode in ['static', 'dynamic']:
-            self.mode = mode
-            self.dynamic_recognizer.reset()
+            # 只有模式真正切换时才重置会话，否则同一模式的连续帧会被
+            # 每帧清空窗口，导致稳定进度永远停在 1/10
+            if mode != self.mode:
+                self.mode = mode
+                self.dynamic_recognizer.reset()
+                # 切换模式即开始新会话，旧会话的稳定结果不带过来
+                self.stability.reset()
+
+    def start_session(self) -> None:
+        """开始新会话：清空稳定性历史，不带入旧会话结果。"""
+        self.stability.reset()
     
     def process_frame(
         self, 
@@ -505,13 +590,17 @@ class SignRecognitionService:
             'mode': self.mode,
             'success': False,
             'result': None,
-            'sentence': ''.join(self.current_sentence)
+            'sentence': ''.join(self.current_sentence),
+            'stability': None
         }
-        
+
+        recognition = None
+        instant_value = None
+
         if self.mode == 'static':
             recognition = self.static_recognizer.recognize(hand_features, hand_data)
             if recognition['success']:
-                result['success'] = True
+                instant_value = recognition['sign']
                 result['result'] = {
                     'type': 'letter',
                     'value': recognition['sign'],
@@ -519,12 +608,11 @@ class SignRecognitionService:
                     'description': recognition['description'],
                     'audio_text': recognition['audio_text']
                 }
-                self._update_sentence(recognition['sign'])
         else:
             self.dynamic_recognizer.add_frame(hand_data)
             recognition = self.dynamic_recognizer.recognize()
             if recognition['success']:
-                result['success'] = True
+                instant_value = recognition['word']
                 result['result'] = {
                     'type': 'word',
                     'value': recognition['word'],
@@ -532,24 +620,33 @@ class SignRecognitionService:
                     'description': recognition['description'],
                     'audio_text': recognition['audio_text']
                 }
-                self._update_sentence(recognition['word'])
-                self.dynamic_recognizer.reset()
-        
+
+        # 无论本帧是否有瞬时结果，都要喂给会话追踪器（None 也参与窗口，
+        # 这样手势消失/切换时旧结果会自然被挤出，不会跨会话残留）
+        stability = self.stability.update(instant_value)
+        result['stability'] = stability
+
+        # success 表示“已达到可正式发布的稳定结果”，只有此时才写句子、才允许 TTS
+        if stability['status'] == 'stable':
+            result['success'] = True
+            if stability['just_published']:
+                self._update_sentence(stability['stable_value'])
+                result['sentence'] = ''.join(self.current_sentence)
+                # 动态词汇发布后重置序列缓冲，准备识别下一个词
+                if self.mode == 'dynamic':
+                    self.dynamic_recognizer.reset()
+
         return result
     
     def _update_sentence(self, value: str) -> None:
-        if not self.sentence_buffer or self.sentence_buffer[-1] != value:
-            self.sentence_buffer.append(value)
-            
-            if len(self.sentence_buffer) >= 3:
-                if len(set(self.sentence_buffer[-3:])) == 1:
-                    if self.sentence_buffer[-1] != (self.current_sentence[-1] if self.current_sentence else None):
-                        self.current_sentence.append(value)
-                    self.sentence_buffer = []
+        if not self.current_sentence or self.current_sentence[-1] != value:
+            self.current_sentence.append(value)
     
     def clear_sentence(self) -> None:
         self.current_sentence = []
         self.sentence_buffer = []
+        # 清空即视为开始新会话
+        self.stability.reset()
     
     def get_learning_content(self) -> Dict[str, List]:
         return {
